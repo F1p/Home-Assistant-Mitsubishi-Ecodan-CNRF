@@ -1,3 +1,5 @@
+void SetRoomTemperature(int Index, float Value);  // FTCTask.h
+
 String MQTT_BASETOPIC = "Ecodan/CNRF";
 
 String MQTT_LWT = MQTT_BASETOPIC + "/LWT";
@@ -265,8 +267,7 @@ void readSettingsFromConfig() {
     if (!invalid) {
       for (int i = 0; i < 8; i++) {
         if (present[i]) {
-          RCInput[i] = newVal[i];
-          RCTemp[i] = roundToNearestHalf(RCInput[i]);
+          SetRoomTemperature(i, newVal[i]);
         }
       }
     }

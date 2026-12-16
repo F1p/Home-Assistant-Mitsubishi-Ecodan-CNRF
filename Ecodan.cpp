@@ -16,9 +16,10 @@
 */
 #include "Ecodan.h"
 
-#include <ESPTelnet.h>
-extern ESPTelnet TelnetServer;
+#include "FTCLog.h"
 #include "Debug.h"
+#undef DEBUGPORT
+#define DEBUGPORT FTCLog  // This file runs in the FTC task: never print straight to telnet
 
 float RCTemp[8];
 int ControllerQTY;
