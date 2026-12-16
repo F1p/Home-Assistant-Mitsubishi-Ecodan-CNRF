@@ -294,7 +294,7 @@ uint8_t ECODAN::UpdateComplete(void) {
   }
 }
 
-uint8_t ECODAN::Lastmsbetweenmsg(void) {
+uint16_t ECODAN::Lastmsbetweenmsg(void) {
   return msbetweenmsg;
 }
 

@@ -706,13 +706,10 @@ void MQTTonData(char* topic, byte* payload, unsigned int length) {
 uint8_t getHeatmiserTemperature(const char* host, uint16_t port) {
   uint8_t result = 1;
   WiFiClient client;  // Use a local instance instead of the Class name
-  // WiFiClient::setTimeout() takes SECONDS on ESP32 but MILLISECONDS on ESP8266. The old setTimeout(10000) was therefore
-  // about 2.7 hours of connect timeout on ESP32, bounded only by the TCP stack, with the whole loop (and FTC traffic) held.
 #ifdef ESP32
-  client.setTimeout(3);
-#else
-  client.setTimeout(3000);
+  client.setConnectionTimeout(3000);
 #endif
+  client.setTimeout(3000);  // Milliseconds. (Core 2.x took seconds; on core 3.x setTimeout(3) gave up after a 3ms gap in the reply)
 
   DEBUG_PRINT("Connecting to: ");
   DEBUG_PRINTLN(host);
@@ -833,6 +830,16 @@ void RequestHeatmiserData(void) {
   }
 }
 
+// PubSubClient stays "connected" after a failed write. When the broker vanishes without closing the connection, every further
+// publish then blocks for another 10s until the keep-alive expires. Close the connection on the first failure instead.
+bool MQTTPublish(const String& Topic, const char* Payload) {
+  if (!MQTTClient1.connected()) { return false; }
+  if (MQTTClient1.publish(Topic.c_str(), Payload)) { return true; }
+  DEBUG_PRINTLN("MQTT publish failed, closing connection");
+  NetworkClient.stop();
+  return false;
+}
+
 void Report(void) {
   JsonDocument doc;
   char Buffer[2048];
@@ -868,8 +875,8 @@ void Report(void) {
 
   serializeJson(doc, Buffer);
 
-  MQTTClient1.publish(MQTT_STATUS_TEMP.c_str(), Buffer, false);
-  MQTTClient1.publish(MQTT_LWT.c_str(), "online");
+  MQTTPublish(MQTT_STATUS_TEMP, Buffer);
+  MQTTPublish(MQTT_LWT, "online");
 }
 
 void StatusReport(void) {
@@ -905,8 +912,8 @@ void StatusReport(void) {
   doc[F("HB_ID")] = Heart_Value;
 
   serializeJson(doc, Buffer);
-  MQTTClient1.publish(MQTT_STATUS_WIFISTATUS.c_str(), Buffer, false);
-  MQTTClient1.publish(MQTT_LWT.c_str(), "online");
+  MQTTPublish(MQTT_STATUS_WIFISTATUS, Buffer);
+  MQTTPublish(MQTT_LWT, "online");
 }
 
 void PublishAllReports(void) {
@@ -1005,10 +1012,12 @@ void CheckForOTAUpdates(void) {
   DEBUG_PRINT(F("Checking for Firmware Updates..."));
 
 #ifdef ESP32
-  http.setConnectTimeout(3000);  // This call is blocking (TLS handshake included), keep it short
+  http.setConnectTimeout(3000);
   http.setTimeout(3000);
+  NetworkClientS.setCACert(witty_house_root_ca);
+  NetworkClientS.setHandshakeTimeout(5);  // Seconds. Not covered by the two timeouts above, the default is 120s
+  http.begin(NetworkClientS, F("https://witty.house/CNRF/update.json"));  //HTTPS
 #endif
-  http.begin(F("https://witty.house/CNRF/update.json"), witty_house_root_ca);  //HTTPS
 
   // start connection and send HTTP header
   int httpCode = http.GET();

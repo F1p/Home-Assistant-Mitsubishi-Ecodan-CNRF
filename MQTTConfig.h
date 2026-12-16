@@ -90,7 +90,7 @@ void readSettingsFromConfig() {
             strcpy(mqttSettings.deviceId, snprintbuffer);
 
             if (doc.containsKey(mqttSettings.wm_mqtt_hostname_identifier)) {
-              if ((strlen(doc[mqttSettings.wm_mqtt_hostname_identifier]) > 0) && ((strlen(doc[mqttSettings.wm_mqtt_hostname_identifier]) + 1) <= hostname_max_length)) {
+              if ((strlen(doc[mqttSettings.wm_mqtt_hostname_identifier]) + 1) <= hostname_max_length) {  // Blank is valid: MQTT not used
                 strcpy(mqttSettings.hostname, doc[mqttSettings.wm_mqtt_hostname_identifier]);
               }
             } else {
