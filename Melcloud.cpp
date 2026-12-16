@@ -16,9 +16,10 @@
 */
 #include "Melcloud.h"
 
-#include <ESPTelnet.h>
-extern ESPTelnet TelnetServer;
+#include "FTCLog.h"
 #include "Debug.h"
+#undef DEBUGPORT
+#define DEBUGPORT FTCLog  // This file runs in the FTC task: never print straight to telnet
 
 uint8_t CNRFInit[] = { 0xfc, 0x7a, 0x04, 0x03, 0x01, 0x00, 0x7e };
 
