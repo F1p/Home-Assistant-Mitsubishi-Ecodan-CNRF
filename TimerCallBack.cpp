@@ -25,8 +25,10 @@ TimerCallBack::TimerCallBack(uint32_t _Delay, void (*_CallBack)(void)) {
 
 
 void TimerCallBack::Process(void) {
-  if ((int32_t)((uint32_t)millis() - TimeofNext) >= 0) {
+  uint32_t Now = millis();
+  if ((int32_t)(Now - TimeofNext) >= 0) {
     TimeofNext += Delay;
+    if ((int32_t)(Now - TimeofNext) >= 0) { TimeofNext = Now + Delay; }  // Was held up: drop the missed ticks instead of firing them in a burst
     CallBack();
   }
 }

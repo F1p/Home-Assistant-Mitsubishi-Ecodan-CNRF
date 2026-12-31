@@ -52,6 +52,7 @@
 #include "HttpsOTAUpdate.h"
 #include "Ecodan.h"
 #include "Melcloud.h"
+#include "FTCLog.h"
 
 extern float RCTemp[8];
 extern int ControllerQTY;
@@ -228,6 +229,9 @@ char packetBuffer[255];
 
 PubSubClient MQTTClient1(NetworkClient);
 ESPTelnet TelnetServer;
+#ifdef ESP32
+FTCLogBuffer FTCLog;
+#endif
 
 
 // Delcare Global Scope for Non-Blocking, always active Portal with "TEMP" placeholder, real values populated later from filesystem
@@ -293,8 +297,7 @@ void MQTTMaintain(void) {
 }
 
 
-void HeatPumpQueryStateEngine(void);
-void HeatPumpKeepAlive(void);
+void MQTTStatusTick(void);
 void Report(void);
 void StatusReport(void);
 void PublishAllReports(void);
@@ -305,16 +308,14 @@ const unsigned long HM_MAX_BACKOFF_MS = 600000;    // Cap: retry at most every 1
 uint8_t HMFailCount = 0;
 unsigned long HMNextTryMs = 0;
 bool HMBackoffActive = false;
-void HeatPumpWriteStateEngine(void);
 void CheckForOTAUpdates(void);
 
 
-TimerCallBack HeatPumpQuery1(1000, HeatPumpQueryStateEngine);  // Set to 400ms (Safe), 320-350ms best time between messages
-TimerCallBack HeatPumpQuery2(2000, HeatPumpKeepAlive);         // Set to 20-30s for heat pump query frequency
+// The timers for the serial communication are in FTCTask.h
+TimerCallBack HeatPumpQuery2(2000, MQTTStatusTick);            // Status publish frequency
 TimerCallBack HeatPumpQuery3(30000, MQTTMaintain);             // Re-connect attempt timer if MQTT is not online (goes through the backoff)
 TimerCallBack HeatPumpQuery4(30000, PublishAllReports);        // Set to 20-30s for heat pump query frequency
 TimerCallBack HeatPumpQuery5(60000, RequestHeatmiserData);     // Query Heatmiser
-TimerCallBack HeatPumpQuery6(1000, HeatPumpWriteStateEngine);  // Set to 500ms (Safe), 320-350ms best time between messages
 TimerCallBack HeatPumpQuery7(3600000, CheckForOTAUpdates);     // Set check period to 1hr
 
 
@@ -333,15 +334,12 @@ bool WiFiConnectedLastLoop = false;
 bool PostWriteTrigger = false;
 int connectionFailures = 0;
 
-// The FTC reply is checked every 2s. One missed window (a lost frame or checksum error) is normal, so only swap the
-// cable/proxy pins (AtomS3) after this many consecutive misses, instead of swapping on the first one.
-const uint8_t FTC_MISSES_BEFORE_SWAP = 5;
-uint8_t FTCMissCount = 0;
-
 extern int cmd_queue_length;
 extern int cmd_queue_position;
 extern bool WriteInProgress;
 extern int CurrentWriteAttempt;
+
+#include "FTCTask.h"
 
 #ifdef ARDUINO_WT32_ETH01
 static bool eth_connected = false;
@@ -386,11 +384,6 @@ void setup() {
   WiFi.mode(WIFI_STA);         // explicitly set mode, esp defaults to STA+AP
   DEBUGPORT.begin(DEBUGBAUD);  // Start Debug
 
-  HEATPUMP_STREAM.begin(SERIAL_BAUD, SERIAL_CONFIG, FTCCable_RxPin, FTCCable_TxPin);  // Rx, Tx
-  HeatPump.SetStream(&HEATPUMP_STREAM);
-  MEL_STREAM.begin(SERIAL_BAUD, SERIAL_CONFIG, MEL_RxPin, MEL_TxPin);  // Rx, Tx
-  MELCloud.SetStream(&MEL_STREAM);
-
 #ifdef ARDUINO_WT32_ETH01
   Network.onEvent(onEvent);
   ETH.begin();
@@ -420,7 +413,8 @@ void setup() {
 #endif
 
   readSettingsFromConfig();
-  initializeWifiManager();
+  FTCStart();               // Start talking to the FTC before anything that can wait for the network
+  initializeWifiManager();  // Blocks for up to 60s when WiFi does not connect
   RecalculateMQTTTopics();
 
   //shouldSaveConfig = true;  // Update the config in File System
@@ -441,13 +435,6 @@ void setup() {
   MDNS.addService("http", "tcp", 80);
   HttpsOTA.onHttpEvent(HttpEvent);
 
-  for (int i = 0; i < 8; i++) {
-    RCInput[i] = 18.0;
-    RCTemp[i] = RCInput[i];
-  }
-
-
-  HeatPumpKeepAlive();
   DEBUG_PRINTLN("Exit Setup");
 }
 
@@ -455,25 +442,31 @@ void setup() {
 void loop() {
   // -- Loop Start -- //
   looppreviousMicros = micros();  // Loop Speed Check
-  ControllerQTY = unitSettings.Quantity;
 
   // -- Process Handlers -- //
-  HeatPumpQuery1.Process();
+  if (!FTCTaskRunning) { FTCService(); }
   HeatPumpQuery2.Process();
   HeatPumpQuery3.Process();
   HeatPumpQuery4.Process();
   HeatPumpQuery5.Process();
-  HeatPumpQuery6.Process();
   HeatPumpQuery7.Process();
   runNonBlockingDiscovery();
 
 
-  MELCloudQueryReplyEngine();
   MQTTClient1.loop();
   TelnetServer.loop();
-  HeatPump.Process();
-  MELCloud.Process();
+  FTCLogToTelnet();
   wifiManager.process();
+
+  // -- Publish on behalf of the FTC task -- //
+  if (FTCReportPending) {
+    FTCReportPending = false;
+    Report();
+  }
+  if (FTCWritePending) {
+    FTCWritePending = false;
+    if (MQTTReconnectBackoff()) { PublishAllReports(); }
+  }
 
 
   otastatus = HttpsOTA.status();
@@ -491,41 +484,6 @@ void loop() {
     saveConfig();
     DEBUG_PRINTLN("Returned");
   }  // Handles WiFiManager Settings Changes
-
-  // -- Heat Pump Write Command Handler -- //
-  if (HeatPump.Status.Write_To_Ecodan_OK && WriteInProgress) {  // A write command is executing
-    DEBUG_PRINTLN(F("Write OK!"));                              // Pause normal processsing until complete
-    HeatPump.Status.Write_To_Ecodan_OK = false;                 // Set back to false
-    WriteInProgress = false;                                    // Set back to false
-    if (cmd_queue_length > cmd_queue_position) {
-      cmd_queue_position++;  // Increment the position
-      CurrentWriteAttempt = 0;
-    } else {
-      cmd_queue_position = 1;  // All commands written, reset
-      cmd_queue_length = 0;
-      CurrentWriteAttempt = 0;
-      PostWriteTrigger = true;  // Allows a number of seconds to pass, then restarts read operation
-      postwrpreviousMillis = millis();
-    }                                                      // Dequeue the last message that was written
-    if (MQTTReconnectBackoff()) { PublishAllReports(); }  // Publish update to the MQTT Topics
-  } else if ((WriteInProgress) && (CurrentWriteAttempt > 10)) {
-    if (cmd_queue_length > cmd_queue_position) {
-      cmd_queue_position++;  // Skip this write + Increment the position
-      CurrentWriteAttempt = 0;
-    } else {
-      cmd_queue_position = 1;  // All commands written, reset
-      cmd_queue_length = 0;
-      CurrentWriteAttempt = 0;
-      PostWriteTrigger = true;  // Allows a number of seconds to pass, then restarts read operation
-      postwrpreviousMillis = millis();
-    }
-  }
-
-  // -- Read Operation Restart -- //
-  if ((PostWriteTrigger) && (millis() - postwrpreviousMillis >= 3000)) {
-    DEBUG_PRINTLN(F("Restarting Read Operations"));
-    PostWriteTrigger = false;
-  }
 
   // -- WiFi Status Handler -- //
   if (WiFi.status() != WL_CONNECTED && !wifiManager.getConfigPortalActive()) {
@@ -671,64 +629,8 @@ void loop() {
   CPULoopSpeed = micros() - looppreviousMicros;  // Loop Speed End Monitor
 }
 
-void HeatPumpKeepAlive(void) {
-  if (!HeatPump.HeatPumpConnected()) {
-    DEBUG_PRINTLN("Heat Pump Disconnected");
-    if (FTCMissCount < 255) { FTCMissCount++; }
-#ifdef ARDUINO_M5STACK_ATOMS3
-    // Swap to the other pins and test the connection, but only after several consecutive missed replies
-    if (FTCMissCount >= FTC_MISSES_BEFORE_SWAP) {
-      FTCMissCount = 0;
-      if (CableConnected) {
-        DEBUG_PRINTLN("Trying to connect via Proxy Circuit Board");
-        HEATPUMP_STREAM.begin(SERIAL_BAUD, SERIAL_CONFIG, FTCProxy_RxPin, FTCProxy_TxPin);  // Rx, Tx
-        HeatPump.SetStream(&HEATPUMP_STREAM);
-        CableConnected = false;
-      } else {
-        DEBUG_PRINTLN("Trying to connect via Cable");
-        HEATPUMP_STREAM.begin(SERIAL_BAUD, SERIAL_CONFIG, FTCCable_RxPin, FTCCable_TxPin);  // Rx, Tx
-        HeatPump.SetStream(&HEATPUMP_STREAM);
-        CableConnected = true;
-      }
-    }
-#endif
-  } else {
-    FTCMissCount = 0;
-  }
-  ftcpreviousMillis = millis();
-  HeatPump.TriggerStatusStateMachine();
+void MQTTStatusTick(void) {
   if (MQTTReconnectBackoff()) { StatusReport(); }
-}
-
-void HeatPumpQueryStateEngine(void) {
-
-  if (cmd_queue_length == 0) {      // If there is no commands awaiting written
-    HeatPump.StatusStateMachine();  // Full Read trigged by CurrentMessage
-  }
-
-  // Call Once Full Update is complete
-  if (HeatPump.UpdateComplete()) {
-    DEBUG_PRINTLN(F("FTC Update Complete"));
-    FTCLoopSpeed = millis() - ftcpreviousMillis;  // Loop Speed End
-    Report();
-  }
-}
-
-void HeatPumpWriteStateEngine(void) {
-  HeatPump.WriteStateMachine();  // Full Read trigged by CurrentMessage
-}
-
-void MELCloudQueryReplyEngine(void) {
-  if (MELCloud.Status.ReplyNow) {
-    if (MELCloud.Status.ActiveMessage == SET_DHW || MELCloud.Status.ActiveMessage == SET_HOL || MELCloud.Status.ActiveMessage == SET_TEMP) {  // The write commands
-      if (!BlockWriteFromMELCloud) { HeatPump.WriteMELCloudCMD(MELCloud.Status.ActiveMessage); }
-    }
-    MELCloud.ReplyStatus(MELCloud.Status.ActiveMessage);  // Reply with the OK Message to MELCloud
-    MELCloud.Status.ReplyNow = false;
-  } else if (MELCloud.Status.ConnectRequest) {
-    MELCloud.Connect();  // Reply to the connect request
-    MELCloud.Status.ConnectRequest = false;
-  }
 }
 
 void MQTTonDisconnect(void* response) {
@@ -782,8 +684,7 @@ void MQTTonData(char* topic, byte* payload, unsigned int length) {
           float value = doc["value"];
           // action indexes RCInput[]/RCTemp[] (8 entries) and value is sent as one byte ((value * 2) + 128), so it must stay below 64C
           if (action >= 1 && action <= 8 && value >= 0 && value <= 63.5) {
-            RCInput[action - 1] = value;
-            RCTemp[action - 1] = roundToNearestHalf(value);
+            SetRoomTemperature(action - 1, value);
           } else {
             DEBUG_PRINTLN("RC input rejected: action must be 1-8 and value 0-63.5");
           }
@@ -805,13 +706,10 @@ void MQTTonData(char* topic, byte* payload, unsigned int length) {
 uint8_t getHeatmiserTemperature(const char* host, uint16_t port) {
   uint8_t result = 1;
   WiFiClient client;  // Use a local instance instead of the Class name
-  // WiFiClient::setTimeout() takes SECONDS on ESP32 but MILLISECONDS on ESP8266. The old setTimeout(10000) was therefore
-  // about 2.7 hours of connect timeout on ESP32, bounded only by the TCP stack, with the whole loop (and FTC traffic) held.
 #ifdef ESP32
-  client.setTimeout(3);
-#else
-  client.setTimeout(3000);
+  client.setConnectionTimeout(3000);
 #endif
+  client.setTimeout(3000);  // Milliseconds. (Core 2.x took seconds; on core 3.x setTimeout(3) gave up after a 3ms gap in the reply)
 
   DEBUG_PRINT("Connecting to: ");
   DEBUG_PRINTLN(host);
@@ -869,8 +767,7 @@ uint8_t getHeatmiserTemperature(const char* host, uint16_t port) {
 
         if (zoneName != nullptr && mqttSettings.z1_name[0] != '\0') {
           if (strcmp(zoneName, mqttSettings.z1_name) == 0) {
-            RCInput[0] = temp;
-            RCTemp[0] = roundToNearestHalf(temp);
+            SetRoomTemperature(0, temp);
             DEBUG_PRINT("Zone 1 Match: ");
             DEBUG_PRINT(zoneName);
             DEBUG_PRINT(" at: ");
@@ -880,8 +777,7 @@ uint8_t getHeatmiserTemperature(const char* host, uint16_t port) {
         }
         if (zoneName != nullptr && mqttSettings.z2_name[0] != '\0') {
           if (strcmp(zoneName, mqttSettings.z2_name) == 0) {
-            RCInput[1] = temp;
-            RCTemp[1] = roundToNearestHalf(temp);
+            SetRoomTemperature(1, temp);
             DEBUG_PRINT("Zone 2 Match: ");
             DEBUG_PRINT(zoneName);
             DEBUG_PRINT(" at: ");
@@ -934,6 +830,16 @@ void RequestHeatmiserData(void) {
   }
 }
 
+// PubSubClient stays "connected" after a failed write. When the broker vanishes without closing the connection, every further
+// publish then blocks for another 10s until the keep-alive expires. Close the connection on the first failure instead.
+bool MQTTPublish(const String& Topic, const char* Payload) {
+  if (!MQTTClient1.connected()) { return false; }
+  if (MQTTClient1.publish(Topic.c_str(), Payload)) { return true; }
+  DEBUG_PRINTLN("MQTT publish failed, closing connection");
+  NetworkClient.stop();
+  return false;
+}
+
 void Report(void) {
   JsonDocument doc;
   char Buffer[2048];
@@ -969,8 +875,8 @@ void Report(void) {
 
   serializeJson(doc, Buffer);
 
-  MQTTClient1.publish(MQTT_STATUS_TEMP.c_str(), Buffer, false);
-  MQTTClient1.publish(MQTT_LWT.c_str(), "online");
+  MQTTPublish(MQTT_STATUS_TEMP, Buffer);
+  MQTTPublish(MQTT_LWT, "online");
 }
 
 void StatusReport(void) {
@@ -997,12 +903,17 @@ void StatusReport(void) {
   doc[F("CPULoopTime")] = CPULoopSpeed;
   doc[F("FTCLoopTime")] = FTCLoopSpeed;
   doc[F("FTCReplyTime")] = HeatPump.Lastmsbetweenmsg();
+  doc[F("FTCMaxGap")] = FTCMaxGap;  // Longest FTC silence since boot (ms). About 2000 is normal
+  doc[F("Uptime")] = millis() / 1000;
+#ifdef ESP32
+  doc[F("ResetReason")] = (int)esp_reset_reason();  // 1 = power on, 3 = software restart, 4 = crash, 9 = brownout
+#endif
 
   doc[F("HB_ID")] = Heart_Value;
 
   serializeJson(doc, Buffer);
-  MQTTClient1.publish(MQTT_STATUS_WIFISTATUS.c_str(), Buffer, false);
-  MQTTClient1.publish(MQTT_LWT.c_str(), "online");
+  MQTTPublish(MQTT_STATUS_WIFISTATUS, Buffer);
+  MQTTPublish(MQTT_LWT, "online");
 }
 
 void PublishAllReports(void) {
@@ -1101,10 +1012,12 @@ void CheckForOTAUpdates(void) {
   DEBUG_PRINT(F("Checking for Firmware Updates..."));
 
 #ifdef ESP32
-  http.setConnectTimeout(3000);  // This call is blocking (TLS handshake included), keep it short
+  http.setConnectTimeout(3000);
   http.setTimeout(3000);
+  NetworkClientS.setCACert(witty_house_root_ca);
+  NetworkClientS.setHandshakeTimeout(5);  // Seconds. Not covered by the two timeouts above, the default is 120s
+  http.begin(NetworkClientS, F("https://witty.house/CNRF/update.json"));  //HTTPS
 #endif
-  http.begin(F("https://witty.house/CNRF/update.json"), witty_house_root_ca);  //HTTPS
 
   // start connection and send HTTP header
   int httpCode = http.GET();

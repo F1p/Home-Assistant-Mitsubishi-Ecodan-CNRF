@@ -176,7 +176,7 @@ void ECODANDECODER::Process0x6C(uint8_t *Buffer, EcodanStatus *Status) {
 
 
 void ECODANDECODER::Process0x68(uint8_t *Buffer, EcodanStatus *Status) {
-  uint8_t Power, SystemOpMode, Zone1ControlMode, Zone2ControlMode, TimerProhibit, Zone1ActiveInput, Zone2ActiveInput, ErrorCode, DHWForce, Holiday, ErrorCodeNum;
+  uint8_t Power, SystemOpMode, Zone1ControlMode, Zone2ControlMode, TimerProhibit, Zone1ActiveInput, Zone2ActiveInput, DHWForce, Holiday, ErrorCodeNum;
   uint8_t SetpointZ1Temp, SetpointZ2Temp;
   bool Write_To_Ecodan_OK;
   Write_To_Ecodan_OK = true;             // For de-queue
@@ -208,7 +208,7 @@ void ECODANDECODER::Process0x68(uint8_t *Buffer, EcodanStatus *Status) {
   Status->TimerProhibit = TimerProhibit;
   Status->SetpointZ2 = ((SetpointZ2Temp - 128.0f) / 2);
   Status->Zone2ControlMode = Zone2ControlMode;
-  Status->ErrorCode = ErrorCode;
+  Status->ErrorCode = ErrorCodeNum;  // 0x90 (144) = J0
   Status->ErrorCodeNum = ErrorCodeNum;
   Status->DHWForce = DHWForce;
   Status->Holiday = Holiday;

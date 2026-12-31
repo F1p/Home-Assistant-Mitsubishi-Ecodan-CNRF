@@ -33,7 +33,7 @@ public:
   void WriteStateMachine(void);
   uint8_t UpdateComplete(void);
   uint8_t HeatPumpConnected(void);
-  uint8_t Lastmsbetweenmsg(void);
+  uint16_t Lastmsbetweenmsg(void);
   void WritetoCNRF(uint8_t byte);
   void WriteMELCloudCMD(uint8_t cmd);
 
@@ -50,7 +50,7 @@ private:
   bool ProcessFlag;
   uint8_t Connected;
 
-  uint8_t msbetweenmsg;
+  uint16_t msbetweenmsg;
 
   MessageStruct TXMessage;
   Stream *DeviceStream;
